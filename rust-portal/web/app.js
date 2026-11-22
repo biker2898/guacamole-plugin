@@ -56,6 +56,40 @@ $("logout").addEventListener("click", async () => {
   show("login");
 });
 
+// ---------- settings (computer list and session bar) ----------
+
+function openSettings() {
+  const dlg = $("settings-dialog");
+  // Inside the viewer while in a session, so it shows in full screen too.
+  $(current ? "viewer" : "home").append(dlg);
+  $("pw-form").reset();
+  $("pw-user").value = $("hello").textContent;
+  $("pw-error").textContent = "";
+  $("pw-error").style.color = "";
+  $("set-res").value = getRes();
+  dlg.showModal();
+  $("set-res").focus();
+}
+$("settings-open").addEventListener("click", openSettings);
+$("hud-settings").addEventListener("click", openSettings);
+$("settings-close").addEventListener("click", () => $("settings-dialog").close());
+$("settings-dialog").addEventListener("close", () => { if (current) $("screen").focus(); });
+$("pw-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = $("pw-error");
+  err.style.color = "";
+  if ($("pw-new").value !== $("pw-repeat").value) {
+    err.textContent = "The new passwords do not match.";
+    return;
+  }
+  const r = await api("/api/password", { current: $("pw-current").value, new: $("pw-new").value });
+  if (r.status === 401 && !current) { $("settings-dialog").close(); return show("login"); }
+  if (!r.ok) { err.textContent = r.data.error || "Could not change the password."; return; }
+  $("pw-form").reset();
+  err.style.color = "var(--muted)";
+  err.textContent = "Password changed.";
+});
+
 async function home(me) {
   $("hello").textContent = me.username;
   $("manage").classList.toggle("hidden", !me.is_admin);
@@ -161,7 +195,7 @@ function getRes() {
 
 function setRes(v) {
   try { localStorage.setItem("res", v); } catch (_) { /* storage blocked */ }
-  for (const id of ["res", "hud-res"]) $(id).value = v;
+  for (const id of ["res", "hud-res", "set-res"]) $(id).value = v;
 }
 
 // The desktop size to ask for: the chosen one, or the window (sharp on HiDPI, up to 1.5x).
@@ -183,11 +217,15 @@ function wantedSize() {
   return { w: even(w, MIN_W, MAX_W), h: even(h, MIN_H, MAX_H) };
 }
 
-for (const id of ["res", "hud-res"]) {
+for (const id of ["res", "hud-res", "set-res"]) {
   for (const [v, label] of RES_OPTIONS) $(id).append(new Option(label, v));
   $(id).value = getRes();
 }
 $("res").addEventListener("change", (e) => setRes(e.target.value));
+$("set-res").addEventListener("change", (e) => {
+  setRes(e.target.value);
+  if (current) resizeRemote(current);
+});
 $("hud-res").addEventListener("change", (e) => {
   setRes(e.target.value);
   $("screen").focus();

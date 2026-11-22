@@ -338,6 +338,16 @@ pub async fn delete_user_sessions(pool: &SqlitePool, user_id: i64) -> sqlx::Resu
     Ok(())
 }
 
+/// Signs a user out everywhere except the session `keep_token_hash`.
+pub async fn delete_other_sessions(pool: &SqlitePool, user_id: i64, keep_token_hash: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?")
+        .bind(user_id)
+        .bind(keep_token_hash)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Replaces the computers a user may open.
 pub async fn set_user_connections(pool: &SqlitePool, user_id: i64, ids: &[i64]) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;

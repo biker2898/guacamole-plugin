@@ -88,6 +88,7 @@ pub(crate) fn router(config: Config, pool: SqlitePool) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
+        .route("/api/password", post(change_password))
         .route("/api/connections", get(connections))
         .route("/api/session", get(session_ws))
         .route("/admin.js", get(admin_js))
@@ -298,6 +299,62 @@ async fn me(State(app): AppState, headers: HeaderMap) -> Response {
         Some(u) => Json(json!({ "username": u.username, "is_admin": u.is_admin })).into_response(),
         None => error(StatusCode::UNAUTHORIZED, "Not signed in."),
     }
+}
+
+#[derive(Deserialize)]
+struct PasswordChange {
+    current: String,
+    new: String,
+}
+
+/// A signed-in user changes their own password. Resetting two-factor
+/// authentication stays with administrators (see `admin_update_user`).
+async fn change_password(
+    State(app): AppState,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordChange>,
+) -> Response {
+    if !same_origin(&headers) {
+        return error(StatusCode::FORBIDDEN, "Bad origin.");
+    }
+    let ip = client_ip(&headers, peer);
+    if app.ban.is_banned(ip) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "Too many failed attempts. Try again in 15 minutes.");
+    }
+    let (Some(token), Some(user)) = (session_token(&headers), current_user(&app, &headers).await) else {
+        return error(StatusCode::UNAUTHORIZED, "Not signed in.");
+    };
+    if req.new.chars().count() < MIN_PASSWORD {
+        return error(StatusCode::BAD_REQUEST, "The new password must be at least 8 characters.");
+    }
+    if req.new == req.current {
+        return error(StatusCode::BAD_REQUEST, "The new password must differ from the current one.");
+    }
+    let stored = user.password_hash.clone();
+    let current = req.current.clone();
+    let matches = tokio::task::spawn_blocking(move || auth::verify_password(&stored, &current))
+        .await
+        .unwrap_or(false);
+    if !matches {
+        // Counts toward the login ban, so a stolen cookie cannot guess passwords.
+        app.ban.record_failure(ip);
+        warn!(%ip, username = %user.username, "password change: wrong current password");
+        return error(StatusCode::BAD_REQUEST, "The current password is wrong.");
+    }
+    let hash = match hash(req.new).await {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    if let Err(e) = db::set_password_hash(&app.pool, user.id, &hash).await {
+        return db_error("change password", e);
+    }
+    // Other browsers signed in as this user must sign in again; this one stays.
+    if let Err(e) = db::delete_other_sessions(&app.pool, user.id, &auth::token_hash(&token)).await {
+        return db_error("change password: sign out other sessions", e);
+    }
+    info!(%ip, username = %user.username, "password changed by user");
+    ok()
 }
 
 async fn connections(State(app): AppState, headers: HeaderMap) -> Response {
@@ -931,6 +988,41 @@ mod tests {
             (Some("biker"), Some(1500), Some(15), Some(60)));
         assert_eq!(traffic["series"][0]["bytes"].as_i64(), Some(1515));
         let (s, _, _) = call(&t, "GET", "/api/admin/traffic", Some(&worker_cookie), false, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn own_password_change() {
+        let t = setup().await;
+        let id = add_user(&t.pool, "worker", "worker-pass", false, None).await;
+        let (_, _, a) = login(&t, "worker", "worker-pass", "").await;
+        let (_, _, b) = login(&t, "worker", "worker-pass", "").await;
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let change = |cur: &str, new: &str| json!({ "current": cur, "new": new });
+
+        let (s, _, _) = call(&t, "POST", "/api/password", Some(&a), false, Some(change("worker-pass", "fresh-pass"))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "needs a same-origin request");
+        let (s, _, _) = call(&t, "POST", "/api/password", None, true, Some(change("worker-pass", "fresh-pass"))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, r, _) = call(&t, "POST", "/api/password", Some(&a), true, Some(change("wrong-pass", "fresh-pass"))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+        let (s, _, _) = call(&t, "POST", "/api/password", Some(&a), true, Some(change("worker-pass", "short"))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        let (s, r, _) = call(&t, "POST", "/api/password", Some(&a), true, Some(change("worker-pass", "fresh-pass"))).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        // This browser stays signed in, the other one is signed out.
+        let (s, _, _) = call(&t, "GET", "/api/me", Some(&a), false, None).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _, _) = call(&t, "GET", "/api/me", Some(&b), false, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _, _) = login(&t, "worker", "worker-pass", "").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _, _) = login(&t, "worker", "fresh-pass", "").await;
+        assert_eq!(s, StatusCode::OK);
+
+        // No way for a user to touch their own 2FA.
+        let (s, _, _) = call(&t, "POST", &format!("/api/admin/users/{id}"), Some(&a), true, Some(json!({ "reset_totp": true }))).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
     }
 }

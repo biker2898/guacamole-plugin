@@ -84,6 +84,7 @@
   .checklist { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px 10px; }
   .dialog-buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap; }
   .dialog-buttons .left { margin-right: auto; }
+  dialog select { width: 100%; padding: 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 15px; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
   #status { position: fixed; left: 50%; top: 45%; transform: translate(-50%, -50%); color: var(--muted); text-align: center; padding: 16px; }
 </style>
@@ -117,7 +118,7 @@
 <div id="home" class="center hidden">
   <div class="card">
     <div class="row"><h1 id="hello" style="margin:0"></h1>
-      <span><button class="link hidden" id="manage">Manage</button> <button class="link" id="logout">Sign out</button></span></div>
+      <span><button class="link hidden" id="manage">Manage</button> <button class="link" id="settings-open">Settings</button> <button class="link" id="logout">Sign out</button></span></div>
     <ul class="list" id="connections"></ul>
     <div class="error" id="home-error"></div>
     <label class="res-pick">Screen size <select id="res"></select></label>
@@ -139,7 +140,7 @@
       </div>
     </form>
   </dialog>
-  <div id="hud" class="collapsed"><span id="hud-grip" title="Drag to move">⋮⋮</span><span id="stats">…</span><span id="hud-more"><select id="hud-res" title="Screen size"></select><button id="paste" title="Send your clipboard text to the computer and paste it">Paste</button><button id="fullscreen">Full screen</button><button id="leave">Leave</button></span><button id="hud-toggle" title="Show controls">☰</button></div>
+  <div id="hud" class="collapsed"><span id="hud-grip" title="Drag to move">⋮⋮</span><span id="stats">…</span><span id="hud-more"><select id="hud-res" title="Screen size"></select><button id="paste" title="Send your clipboard text to the computer and paste it">Paste</button><button id="fullscreen">Full screen</button><button id="hud-settings" title="Screen size and password">Settings</button><button id="leave">Leave</button></span><button id="hud-toggle" title="Show controls">☰</button></div>
 </div>
 
 <div id="admin" class="hidden">
@@ -221,6 +222,28 @@
       <button type="button" class="btn danger left" id="c-delete">Delete</button>
       <button type="button" class="btn secondary" id="c-cancel">Cancel</button>
       <button type="submit" class="btn">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="settings-dialog">
+  <h2>Settings</h2>
+  <label for="set-res">Screen size</label>
+  <select id="set-res"></select>
+  <form id="pw-form">
+    <h2 style="margin-top:20px">Change password</h2>
+    <input autocomplete="username" id="pw-user" class="hidden" readonly>
+    <label for="pw-current">Current password</label>
+    <input id="pw-current" type="password" autocomplete="current-password" required>
+    <label for="pw-new">New password (at least 8 characters)</label>
+    <input id="pw-new" type="password" autocomplete="new-password" minlength="8" required>
+    <label for="pw-repeat">Repeat new password</label>
+    <input id="pw-repeat" type="password" autocomplete="new-password" minlength="8" required>
+    <p class="note">Other browsers signed in as you will be signed out. To reset two-factor authentication, ask an administrator.</p>
+    <div class="error" id="pw-error"></div>
+    <div class="dialog-buttons">
+      <button type="button" class="btn secondary" id="settings-close">Close</button>
+      <button type="submit" class="btn">Change password</button>
     </div>
   </form>
 </dialog>
