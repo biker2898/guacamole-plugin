@@ -135,6 +135,25 @@ const MODIFIERS = new Set([
   "MetaLeft", "MetaRight", "CapsLock", "NumLock", "ScrollLock",
 ]);
 
+// Lock keys, as bits of the RDP synchronize event.
+const LOCKS = { ScrollLock: 1, NumLock: 2, CapsLock: 4 };
+// Macs have no Num Lock (the keypad always types digits) and report it off.
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
+
+// Windows keeps its own Caps/Num/Scroll Lock state per session, so a lock
+// already on here (or toggled while the page was in the background) made
+// typing come out reversed. Before a key or click, tell Windows the
+// browser's state whenever it differs from what Windows was last given.
+function syncLocks(s, e) {
+  if (!e.getModifierState) return null;
+  let l = 0;
+  for (const [k, bit] of Object.entries(LOCKS)) if (e.getModifierState(k)) l |= bit;
+  if (IS_MAC) l |= LOCKS.NumLock;
+  if (l === s.locks) return null;
+  s.locks = l;
+  return { t: "l", l };
+}
+
 let current = null;
 
 // Shows a message over the screen; with `retry`, a Reconnect button under it.
@@ -286,6 +305,7 @@ async function openSession(conn, attempt = 0) {
   const s = {
     conn, attempt, connected: false, lost: false, error: null, retry: false, pc, dc, ws, remote: { w: width, h: height }, timers: [], cleanup: [],
     keyChain: Promise.resolve(), clipIn: "", cursors: new Map(),
+    locks: null, // lock state last sent to Windows (null: not yet)
   };
   current = s;
 
@@ -406,6 +426,8 @@ function attachInput(s, video) {
     if (sound.srcObject && sound.paused) sound.play().catch(() => {});
     video.setPointerCapture(e.pointerId);
     pendingMove = null;
+    const sync = syncLocks(s, e);
+    if (sync) send(s, sync);
     send(s, { t: "b", b: e.button, d: true, ...remotePos(s, video, e) });
   });
   on(video, "pointerup", (e) => {
@@ -450,9 +472,15 @@ function attachInput(s, video) {
     // the clipboard (works in Firefox, which refuses clipboard.readText).
     if (!isPaste) e.preventDefault();
     const clip = isPaste ? clipboardForPaste(s) : null;
+    // A lock key toggles Windows' lock itself; browsers disagree on whether
+    // its own event already shows the new state, so only other keys check.
+    let sync = null;
+    if (e.code in LOCKS) {
+      if (down && s.locks !== null) s.locks ^= LOCKS[e.code];
+    } else if (down) sync = syncLocks(s, e);
     s.keyChain = s.keyChain
       .then(() => clip)
-      .then(() => send(s, { t: "k", c, d: down }));
+      .then(() => { if (sync) send(s, sync); send(s, { t: "k", c, d: down }); });
   };
   on(window, "keydown", key(true));
   on(window, "keyup", key(false));

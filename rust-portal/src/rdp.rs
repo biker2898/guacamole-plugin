@@ -38,6 +38,8 @@ use crate::session::Shared;
 pub enum InputMsg {
     Ops(Vec<Operation>),
     ReleaseAll,
+    /// Set Windows' lock keys (bits as in the RDP synchronize event).
+    Locks(u8),
     /// The browser's clipboard text, to offer to Windows.
     Clipboard(String),
     /// The viewer wants a new desktop size (already clamped and even).
@@ -254,6 +256,7 @@ pub async fn run(
                 let events = match msg {
                     Some(InputMsg::Ops(ops)) => apply_input(&mut input, ops),
                     Some(InputMsg::ReleaseAll) => input.release_all().into_vec(),
+                    Some(InputMsg::Locks(l)) => sync_locks(&input, l),
                     Some(InputMsg::Clipboard(text)) => {
                         clip.local = Some(text);
                         if let Some(c) = stage.get_svc_processor_mut::<CliprdrClient>().filter(|c| c.is_ready()) {
@@ -390,6 +393,19 @@ fn apply_input(input: &mut Database, ops: Vec<Operation>) -> Vec<FastPathInputEv
             }
             op => events.extend(input.apply([op])),
         }
+    }
+    events
+}
+
+/// A synchronize event setting the lock keys. It also lifts every key on
+/// the server, so the keys still held here (Shift of Shift+A) are pressed
+/// again after it.
+fn sync_locks(input: &Database, locks: u8) -> Vec<FastPathInputEvent> {
+    let mut events = vec![ironrdp_input::synchronize_event(locks & 1 != 0, locks & 2 != 0, locks & 4 != 0, false)];
+    for idx in input.keyboard_state().iter_ones() {
+        let (extended, code) = (idx >= 256, (idx & 0xff) as u8);
+        let flags = if extended { KeyboardFlags::EXTENDED } else { KeyboardFlags::empty() };
+        events.push(FastPathInputEvent::KeyboardEvent(flags, code));
     }
     events
 }

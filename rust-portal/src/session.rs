@@ -162,6 +162,9 @@ enum ClientInput {
     /// Key by scancode (0xE0xx for extended keys).
     #[serde(rename = "k")]
     Key { c: u16, d: bool },
+    /// The browser's lock keys: bit 1 Scroll, 2 Num, 4 Caps Lock.
+    #[serde(rename = "l")]
+    Locks { l: u8 },
     /// Release everything (window lost focus).
     #[serde(rename = "r")]
     Release,
@@ -199,6 +202,7 @@ fn to_input(msg: ClientInput) -> InputMsg {
                 Operation::KeyReleased(code)
             }])
         }
+        ClientInput::Locks { l } => InputMsg::Locks(l),
         ClientInput::Release => InputMsg::ReleaseAll,
         ClientInput::Size { w, h } => InputMsg::Resize {
             width: even_clamp(w, MIN_SIZE.0, MAX_SIZE.0),
