@@ -415,7 +415,21 @@ function attachInput(s, video) {
     s.cleanup.push(() => target.removeEventListener(type, fn, opts));
   };
 
+  // e.buttons bit of each web button number (0 left, 1 middle, 2 right).
+  const BUTTON_BIT = [1, 4, 2, 8, 16];
+  const held = new Map(); // pointerId -> web button sent as pressed
+  let lastRight = -1e9; // when a right button last went down or up
+  const button = (b, d, e) => {
+    if (b === 2) lastRight = performance.now();
+    send(s, { t: "b", b, d, ...remotePos(s, video, e) });
+  };
+
   on(video, "pointermove", (e) => {
+    // A second button pressed or let go while one is held comes as a move.
+    if (e.button >= 0 && e.button < BUTTON_BIT.length && held.has(e.pointerId)) {
+      pendingMove = null;
+      return button(e.button, (e.buttons & BUTTON_BIT[e.button]) !== 0, e);
+    }
     pendingMove = remotePos(s, video, e);
     if (!raf) raf = requestAnimationFrame(flushMove);
   });
@@ -428,13 +442,30 @@ function attachInput(s, video) {
     pendingMove = null;
     const sync = syncLocks(s, e);
     if (sync) send(s, sync);
-    send(s, { t: "b", b: e.button, d: true, ...remotePos(s, video, e) });
+    // Some trackpads report a right press only in e.buttons.
+    const b = e.button === 0 && (e.buttons & 3) === 2 ? 2 : e.button;
+    held.set(e.pointerId, b);
+    button(b, true, e);
   });
-  on(video, "pointerup", (e) => {
+  const up = (e) => {
+    if (!held.has(e.pointerId)) return;
     e.preventDefault();
-    send(s, { t: "b", b: e.button, d: false, ...remotePos(s, video, e) });
+    const b = e.type === "pointerup" && e.button >= 0 && e.button !== held.get(e.pointerId) ? e.button : held.get(e.pointerId);
+    held.delete(e.pointerId);
+    button(b, false, e);
+  };
+  on(video, "pointerup", up);
+  on(video, "pointercancel", up);
+  // Android's two-finger trackpad tap (and similar) arrives only as a
+  // context menu request, with no right-button press: click right in
+  // Windows. A real right press shows up as a pointer event within a
+  // moment of this, and is not doubled.
+  on(video, "contextmenu", (e) => {
+    e.preventDefault();
+    if (performance.now() - lastRight < 1000 || held.size) return;
+    button(2, true, e);
+    button(2, false, e);
   });
-  on(video, "contextmenu", (e) => e.preventDefault());
   // Wheel: one Windows notch (120) per mouse-wheel click. Touchpads and
   // smooth-scrolling mice fire many small events per click; each used to be
   // sent as a full notch, so Excel scrolled far past where the user stopped
