@@ -419,16 +419,36 @@ function attachInput(s, video) {
   const BUTTON_BIT = [1, 4, 2, 8, 16];
   const held = new Map(); // pointerId -> web button sent as pressed
   let lastRight = -1e9; // when a right button last went down or up
-  const button = (b, d, e) => {
+  const button = (b, d, e) => buttonAt(b, d, remotePos(s, video, e));
+  const buttonAt = (b, d, pos) => {
     if (b === 2) lastRight = performance.now();
-    send(s, { t: "b", b, d, ...remotePos(s, video, e) });
+    send(s, { t: "b", b, d, ...pos });
+  };
+
+  // Long press = right click on touch screens, and on Android for the
+  // trackpad too (its two-finger tap reaches the page as nothing usable).
+  // The left press waits until the pointer moves (a drag), lifts (a
+  // click) or stays put long enough (a right click instead).
+  const LONG_PRESS_MS = 600;
+  const LONG_PRESS_SLOP = 10; // CSS pixels of wobble still counted as holding still
+  const ANDROID = /Android/.test(navigator.userAgent);
+  let press = null; // { id, x, y, pos, timer } while a left press waits
+  const pressLeft = () => {
+    clearTimeout(press.timer);
+    buttonAt(0, true, press.pos);
+    press = null;
   };
 
   on(video, "pointermove", (e) => {
     // A second button pressed or let go while one is held comes as a move.
     if (e.button >= 0 && e.button < BUTTON_BIT.length && held.has(e.pointerId)) {
       pendingMove = null;
+      if (press && press.id === e.pointerId) pressLeft();
       return button(e.button, (e.buttons & BUTTON_BIT[e.button]) !== 0, e);
+    }
+    if (press && press.id === e.pointerId) {
+      if (Math.hypot(e.clientX - press.x, e.clientY - press.y) <= LONG_PRESS_SLOP) return;
+      pressLeft();
     }
     pendingMove = remotePos(s, video, e);
     if (!raf) raf = requestAnimationFrame(flushMove);
@@ -445,20 +465,41 @@ function attachInput(s, video) {
     // Some trackpads report a right press only in e.buttons.
     const b = e.button === 0 && (e.buttons & 3) === 2 ? 2 : e.button;
     held.set(e.pointerId, b);
+    if (b === 0 && !press && (e.pointerType === "touch" || e.pointerType === "pen" || ANDROID)) {
+      const id = e.pointerId;
+      press = { id, x: e.clientX, y: e.clientY, pos: remotePos(s, video, e) };
+      press.timer = setTimeout(() => {
+        buttonAt(2, true, press.pos);
+        buttonAt(2, false, press.pos);
+        press = null;
+        held.set(id, null); // its lift sends nothing
+      }, LONG_PRESS_MS);
+      return;
+    }
     button(b, true, e);
   });
   const up = (e) => {
     if (!held.has(e.pointerId)) return;
     e.preventDefault();
-    const b = e.type === "pointerup" && e.button >= 0 && e.button !== held.get(e.pointerId) ? e.button : held.get(e.pointerId);
+    if (press && press.id === e.pointerId) {
+      if (e.type === "pointercancel") {
+        clearTimeout(press.timer);
+        press = null;
+        held.delete(e.pointerId);
+        return;
+      }
+      pressLeft();
+    }
+    const was = held.get(e.pointerId);
     held.delete(e.pointerId);
+    if (was === null) return;
+    const b = e.type === "pointerup" && e.button >= 0 && e.button !== was ? e.button : was;
     button(b, false, e);
   };
   on(video, "pointerup", up);
   on(video, "pointercancel", up);
-  // Android's two-finger trackpad tap (and similar) arrives only as a
-  // context menu request, with no right-button press: click right in
-  // Windows. A real right press shows up as a pointer event within a
+  // Some devices ask for a context menu with no right-button press:
+  // click right in Windows. A real right press shows up as a pointer event within a
   // moment of this, and is not doubled.
   on(video, "contextmenu", (e) => {
     e.preventDefault();
