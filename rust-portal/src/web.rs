@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +21,7 @@ use tracing::{info, warn};
 
 use crate::auth::{self, LoginBan};
 use crate::db::{self, ConnectionInput, User, UserFlag};
+use crate::files::{self, FsError};
 use crate::Config;
 
 const COOKIE: &str = "rp_session";
@@ -91,6 +93,9 @@ pub(crate) fn router(config: Config, pool: SqlitePool) -> Router {
         .route("/api/password", post(change_password))
         .route("/api/connections", get(connections))
         .route("/api/session", get(session_ws))
+        .route("/api/files", get(files_list))
+        .route("/api/files/download", get(files_download))
+        .route("/api/files/upload", post(files_upload))
         .route("/admin.js", get(admin_js))
         .route("/api/admin/users", get(admin_users).post(admin_create_user))
         .route("/api/admin/users/{id}", post(admin_update_user).delete(admin_delete_user))
@@ -399,6 +404,13 @@ async fn session_ws(
         _ => return error(StatusCode::NOT_FOUND, "No such computer."),
     };
     let config = app.config.clone();
+    let drive = match drive_dir(&app, &user).await {
+        Ok(dir) => dir,
+        Err(e) => {
+            warn!(username = %user.username, "shared folder unavailable: {e}");
+            None
+        }
+    };
     ws.on_upgrade(move |socket| async move {
         let id = app.next_live_id.fetch_add(1, Ordering::Relaxed);
         let stop = Arc::new(Notify::new());
@@ -415,7 +427,7 @@ async fn session_ws(
             },
         );
         let _guard = LiveGuard(app.clone(), id);
-        crate::session::run(socket, conn, config, user.username, user.id, app.pool.clone(), stop).await;
+        crate::session::run(socket, conn, config, user.username, user.id, app.pool.clone(), stop, drive).await;
     })
 }
 
@@ -788,6 +800,236 @@ async fn admin_end_session(State(app): AppState, headers: HeaderMap, Path(id): P
     }
 }
 
+// ---------- shared files ----------
+
+/// One upload request carries at most this much (Cloudflare refuses request
+/// bodies over 100 MB, so the page sends big files in parts).
+const UPLOAD_PART_MAX: u64 = 64 << 20;
+/// Largest file the page may upload.
+const UPLOAD_MAX: u64 = 20 << 30;
+
+/// The user's shared folder, created if missing; None if sharing is off.
+async fn drive_dir(app: &App, user: &User) -> std::io::Result<Option<PathBuf>> {
+    let Some(root) = app.config.drive_root.clone() else { return Ok(None) };
+    let (name, id) = (user.username.clone(), user.id);
+    tokio::task::spawn_blocking(move || files::user_dir(&root, &name, id).map(Some))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// The signed-in user and their shared folder, or the response to send instead.
+async fn files_user(app: &App, headers: &HeaderMap) -> Result<(User, PathBuf), Response> {
+    let Some(user) = current_user(app, headers).await else {
+        return Err(error(StatusCode::UNAUTHORIZED, "Not signed in."));
+    };
+    match drive_dir(app, &user).await {
+        Ok(Some(dir)) => Ok((user, dir)),
+        Ok(None) => Err(error(StatusCode::NOT_FOUND, "File sharing is turned off.")),
+        Err(e) => {
+            warn!(username = %user.username, "shared folder unavailable: {e}");
+            Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Your files are not available right now."))
+        }
+    }
+}
+
+fn fs_error(e: FsError) -> Response {
+    match e {
+        FsError::BadPath => error(StatusCode::BAD_REQUEST, "Windows cannot use that name."),
+        FsError::NotFound => error(StatusCode::NOT_FOUND, "Not found. It may have been moved or deleted."),
+        FsError::Io(e) => {
+            warn!("shared files: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read or write the file.")
+        }
+    }
+}
+
+/// Runs blocking file work off the async threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, FsError> + Send + 'static) -> Result<T, Response> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r.map_err(fs_error),
+        Err(e) => Err(fs_error(FsError::Io(std::io::Error::other(e)))),
+    }
+}
+
+#[derive(Deserialize)]
+struct FilesQuery {
+    #[serde(default)]
+    path: String,
+}
+
+async fn files_list(State(app): AppState, headers: HeaderMap, Query(q): Query<FilesQuery>) -> Response {
+    let (_, dir) = match files_user(&app, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match blocking(move || files::list(&files::resolve(&dir, &q.path)?)).await {
+        Ok(entries) => ([NO_STORE], Json(json!({ "entries": entries }))).into_response(),
+        Err(r) => r,
+    }
+}
+
+const NO_STORE: (header::HeaderName, &str) = (header::CACHE_CONTROL, "no-store");
+
+async fn files_download(State(app): AppState, headers: HeaderMap, Query(q): Query<FilesQuery>) -> Response {
+    use tokio::io::AsyncReadExt as _;
+    let (user, dir) = match files_user(&app, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let rel = q.path.clone();
+    let (path, file, size) = match blocking(move || {
+        let path = files::resolve(&dir, &rel)?;
+        let file = std::fs::File::open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(FsError::NotFound);
+        }
+        Ok((path, file, meta.len()))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    info!(username = %user.username, path = %q.path, size, "file download");
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stream = futures_util::stream::unfold(Some(tokio::fs::File::from_std(file)), |file| async move {
+        let mut file = file?;
+        let mut buf = vec![0u8; 256 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(axum::body::Bytes::from(buf)), Some(file)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (header::CONTENT_DISPOSITION, files::content_disposition(&name)),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    /// Folder to put the file in.
+    #[serde(default)]
+    path: String,
+    name: String,
+    /// Chosen by the page for this upload; ties its parts together.
+    id: String,
+    /// Where this part starts in the file.
+    offset: u64,
+    /// This is the last part.
+    #[serde(default)]
+    done: bool,
+}
+
+/// Receives one part of a file. Parts collect outside the user's folder and
+/// the finished file is moved in, so Windows never sees half a file. An
+/// existing file of the same name is replaced.
+async fn files_upload(
+    State(app): AppState,
+    headers: HeaderMap,
+    Query(q): Query<UploadQuery>,
+    body: axum::body::Body,
+) -> Response {
+    use futures_util::StreamExt as _;
+    use tokio::io::AsyncWriteExt as _;
+    if !same_origin(&headers) {
+        return error(StatusCode::FORBIDDEN, "Bad origin.");
+    }
+    let (user, dir) = match files_user(&app, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !files::valid_name(&q.name) {
+        return error(StatusCode::BAD_REQUEST, "Windows cannot use that file name.");
+    }
+    let Some(root) = app.config.drive_root.clone() else {
+        return error(StatusCode::NOT_FOUND, "File sharing is turned off.");
+    };
+    let folder = files::folder_name(&user.username, user.id);
+    let (rel, id, offset) = (q.path.clone(), q.id.clone(), q.offset);
+    let (target_dir, temp) = match blocking(move || {
+        let target = files::resolve(&dir, &rel)?;
+        if !target.is_dir() {
+            return Err(FsError::NotFound);
+        }
+        if offset == 0 {
+            files::clean_stale_uploads(&root);
+        }
+        Ok((target, files::upload_temp(&root, &folder, &id)?))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let opened = if offset == 0 {
+        tokio::fs::File::create(&temp).await
+    } else {
+        tokio::fs::OpenOptions::new().append(true).open(&temp).await
+    };
+    let mut file = match opened {
+        Ok(f) => f,
+        Err(_) => return error(StatusCode::CONFLICT, "The upload was interrupted. Please upload the file again."),
+    };
+    match file.metadata().await {
+        Ok(m) if m.len() == offset => {}
+        _ => return error(StatusCode::CONFLICT, "The upload was interrupted. Please upload the file again."),
+    }
+    let mut got = 0u64;
+    let mut stream = body.into_data_stream();
+    let failed = |status, message: &str| {
+        let temp = temp.clone();
+        let r = error(status, message);
+        async move {
+            let _ = tokio::fs::remove_file(&temp).await;
+            r
+        }
+    };
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return failed(StatusCode::BAD_REQUEST, "The upload was interrupted. Please upload the file again.").await;
+        };
+        got += chunk.len() as u64;
+        if got > UPLOAD_PART_MAX || offset + got > UPLOAD_MAX {
+            return failed(StatusCode::PAYLOAD_TOO_LARGE, "The file is too large (20 GB at most).").await;
+        }
+        if let Err(e) = file.write_all(&chunk).await {
+            warn!(username = %user.username, "upload write failed: {e}");
+            return failed(StatusCode::INSUFFICIENT_STORAGE, "Could not save the file on the server.").await;
+        }
+    }
+    if let Err(e) = file.flush().await {
+        warn!(username = %user.username, "upload write failed: {e}");
+        return failed(StatusCode::INSUFFICIENT_STORAGE, "Could not save the file on the server.").await;
+    }
+    drop(file);
+    let size = offset + got;
+    if q.done {
+        let dest = target_dir.join(&q.name);
+        if tokio::fs::symlink_metadata(&dest).await.is_ok_and(|m| !m.is_file()) {
+            return failed(StatusCode::CONFLICT, "A folder with that name is already there.").await;
+        }
+        if let Err(e) = tokio::fs::rename(&temp, &dest).await {
+            warn!(username = %user.username, "upload rename failed: {e}");
+            return failed(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the file on the server.").await;
+        }
+        info!(username = %user.username, path = %q.path, name = %q.name, size, "file upload");
+    }
+    Json(json!({ "size": size })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -811,6 +1053,7 @@ mod tests {
             for ext in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{ext}", self.0.display()));
             }
+            let _ = std::fs::remove_dir_all(self.0.with_extension("drive"));
         }
     }
 
@@ -823,6 +1066,7 @@ mod tests {
             udp_ports: (50000, 50001),
             db_url: String::new(),
             max_bitrate: 1_000_000,
+            drive_root: Some(path.with_extension("drive")),
         };
         let router = router(config, pool.clone()).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
         T { router, pool, _dir: TempDb(path) }
@@ -1024,5 +1268,67 @@ mod tests {
         // No way for a user to touch their own 2FA.
         let (s, _, _) = call(&t, "POST", &format!("/api/admin/users/{id}"), Some(&a), true, Some(json!({ "reset_totp": true }))).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    async fn raw(t: &T, method: &str, path: &str, cookie: &str, body: &'static [u8]) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, format!("https://{HOST}"))
+            .header(header::COOKIE, cookie)
+            .body(Body::from(body))
+            .unwrap();
+        let res = t.router.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        (status, headers, axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec())
+    }
+
+    #[tokio::test]
+    async fn shared_files() {
+        let t = setup().await;
+        add_user(&t.pool, "worker", "worker-pass", false, None).await;
+        add_user(&t.pool, "other", "other-pass", false, None).await;
+        let (_, _, a) = login(&t, "worker", "worker-pass", "").await;
+        let (_, _, b) = login(&t, "other", "other-pass", "").await;
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let id = "0123456789abcdef";
+
+        let (s, r, _) = call(&t, "GET", "/api/files", None, false, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{r}");
+        let (s, r, _) = call(&t, "GET", "/api/files", Some(&a), false, None).await;
+        assert_eq!((s, r), (StatusCode::OK, json!({ "entries": [] })));
+
+        // In two parts; the file appears only after the last one.
+        let up = |name: &str, offset: u64, done: bool| {
+            format!("/api/files/upload?path=&name={name}&id={id}&offset={offset}&done={done}")
+        };
+        let (s, _, _) = raw(&t, "POST", &up("r%C3%A9sum%C3%A9.txt", 0, false), &a, b"hello ").await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, r, _) = call(&t, "GET", "/api/files", Some(&a), false, None).await;
+        assert_eq!(r, json!({ "entries": [] }));
+        let (s, _, _) = raw(&t, "POST", &up("r%C3%A9sum%C3%A9.txt", 3, true), &a, b"x").await;
+        assert_eq!(s, StatusCode::CONFLICT, "a part out of step is refused");
+        let (s, _, _) = raw(&t, "POST", &up("r%C3%A9sum%C3%A9.txt", 0, false), &a, b"hello ").await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _, _) = raw(&t, "POST", &up("r%C3%A9sum%C3%A9.txt", 6, true), &a, b"world").await;
+        assert_eq!(s, StatusCode::OK);
+
+        let (_, r, _) = call(&t, "GET", "/api/files", Some(&a), false, None).await;
+        assert_eq!(r["entries"][0]["name"], "résumé.txt");
+        assert_eq!(r["entries"][0]["size"], 11);
+        let (s, h, body) = raw(&t, "GET", "/api/files/download?path=r%C3%A9sum%C3%A9.txt", &a, b"").await;
+        assert_eq!((s, body.as_slice()), (StatusCode::OK, b"hello world".as_slice()));
+        assert!(h[header::CONTENT_DISPOSITION].to_str().unwrap().contains("filename*=UTF-8''r%C3%A9sum%C3%A9.txt"));
+
+        // Each user sees only their own folder.
+        let (_, r, _) = call(&t, "GET", "/api/files", Some(&b), false, None).await;
+        assert_eq!(r, json!({ "entries": [] }));
+        let (s, _, _) = raw(&t, "GET", "/api/files/download?path=..%2Fworker%2Fr%C3%A9sum%C3%A9.txt", &b, b"").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _, _) = raw(&t, "POST", &up("a%2Fb", 0, true), &a, b"x").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _, _) = raw(&t, "POST", &up("..", 0, true), &a, b"x").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 }

@@ -86,6 +86,21 @@
   .dialog-buttons .left { margin-right: auto; }
   dialog select { width: 100%; padding: 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 15px; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+  #files-dialog { width: min(640px, calc(100vw - 32px)); }
+  #files-dialog.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
+  .crumbs { display: flex; flex-wrap: wrap; gap: 2px 4px; align-items: center; font-size: 14px; margin: 8px 0; color: var(--muted); }
+  .crumbs button { width: auto; margin: 0; padding: 0; background: none; color: var(--accent); font-size: 14px; }
+  .files-list { list-style: none; padding: 0; margin: 0; max-height: min(50vh, 420px); overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+  .files-list li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 14px; }
+  .files-list li:last-child { border-bottom: 0; }
+  .files-list li.empty { color: var(--muted); justify-content: center; }
+  .files-list a, .files-list .open { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); text-decoration: none; cursor: pointer; text-align: left; width: auto; margin: 0; padding: 0; background: none; font-size: 14px; }
+  .files-list a:hover, .files-list .open:hover { color: var(--accent); }
+  .files-list .meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .uploads { font-size: 13px; margin-top: 8px; }
+  .uploads div { display: flex; justify-content: space-between; gap: 10px; color: var(--muted); }
+  .uploads div span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .uploads .bad { color: var(--bad); }
   #status { position: fixed; left: 50%; top: 45%; transform: translate(-50%, -50%); color: var(--muted); text-align: center; padding: 16px; }
 </style>
 </head>
@@ -118,7 +133,7 @@
 <div id="home" class="center hidden">
   <div class="card">
     <div class="row"><h1 id="hello" style="margin:0"></h1>
-      <span><button class="link hidden" id="manage">Manage</button> <button class="link" id="settings-open">Settings</button> <button class="link" id="logout">Sign out</button></span></div>
+      <span><button class="link hidden" id="manage">Manage</button> <button class="link" id="files-open">Files</button> <button class="link" id="settings-open">Settings</button> <button class="link" id="logout">Sign out</button></span></div>
     <ul class="list" id="connections"></ul>
     <div class="error" id="home-error"></div>
     <label class="res-pick">Screen size <select id="res"></select></label>
@@ -140,7 +155,7 @@
       </div>
     </form>
   </dialog>
-  <div id="hud" class="collapsed"><span id="hud-grip" title="Drag to move">⋮⋮</span><span id="stats">…</span><span id="hud-more"><select id="hud-res" title="Screen size"></select><button id="paste" title="Send your clipboard text to the computer and paste it">Paste</button><button id="fullscreen">Full screen</button><button id="hud-settings" title="Screen size and password">Settings</button><button id="leave">Leave</button></span><button id="hud-toggle" title="Show controls">☰</button></div>
+  <div id="hud" class="collapsed"><span id="hud-grip" title="Drag to move">⋮⋮</span><span id="stats">…</span><span id="hud-more"><select id="hud-res" title="Screen size"></select><button id="paste" title="Send your clipboard text to the computer and paste it">Paste</button><button id="fullscreen">Full screen</button><button id="hud-files" title="Shared files: upload, download (WORKDRIVE in Windows)">Files</button><button id="hud-settings" title="Screen size and password">Settings</button><button id="leave">Leave</button></span><button id="hud-toggle" title="Show controls">☰</button></div>
 </div>
 
 <div id="admin" class="hidden">
@@ -224,6 +239,21 @@
       <button type="submit" class="btn">Save</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="files-dialog">
+  <div class="row" style="margin:0"><h2 style="margin:0">Shared files</h2><button class="link" id="files-close">Close</button></div>
+  <p class="note">The same files are on the drive <b>WORKDRIVE</b> in Windows (File Explorer, This PC).
+    Click a file to download it. To upload, use the button or drop files here.</p>
+  <div class="crumbs" id="files-crumbs"></div>
+  <ul class="files-list" id="files-list"></ul>
+  <div class="error" id="files-error"></div>
+  <div class="uploads" id="files-uploads"></div>
+  <input type="file" id="files-pick" multiple class="hidden">
+  <div class="dialog-buttons">
+    <button type="button" class="btn secondary" id="files-refresh">Refresh</button>
+    <button type="button" class="btn" id="files-upload">Upload files</button>
+  </div>
 </dialog>
 
 <dialog id="settings-dialog">

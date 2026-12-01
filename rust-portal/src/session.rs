@@ -379,6 +379,7 @@ pub async fn run(
     user_id: i64,
     pool: sqlx::SqlitePool,
     stop: Arc<tokio::sync::Notify>,
+    drive: Option<std::path::PathBuf>,
 ) {
     let id = conn.id;
     info!(user = %username, connection = id, "session start");
@@ -395,7 +396,7 @@ pub async fn run(
     };
     // Every log line of the session (stats, WebRTC, errors) names the user.
     let span = tracing::info_span!("session", user = %username, connection = id);
-    let result = run_inner(&mut ws, conn, &config, &stop, &traffic).instrument(span).await;
+    let result = run_inner(&mut ws, conn, &config, &stop, &traffic, drive).instrument(span).await;
     flusher.abort();
     // What came after the last minute's write.
     flush_traffic(&pool, user_id, id, &traffic).await;
@@ -458,6 +459,7 @@ async fn run_inner(
     config: &Config,
     stop: &tokio::sync::Notify,
     traffic: &Traffic,
+    drive: Option<std::path::PathBuf>,
 ) -> anyhow::Result<&'static str> {
     // 1. The browser sends its offer and screen size.
     let start: Start = loop {
@@ -498,7 +500,7 @@ async fn run_inner(
     // About 1 s of sound; older packets are dropped if the viewer stalls.
     let (audio_tx, mut audio_rx) = mpsc::channel(50);
     let out = RdpOut { events: events_tx, audio: audio_tx };
-    let mut rdp = tokio::spawn(crate::rdp::run(conn, width, height, shared.clone(), input_rx, out));
+    let mut rdp = tokio::spawn(crate::rdp::run(conn, width, height, shared.clone(), input_rx, out, drive));
     let encoder = crate::encode::spawn(shared.clone(), config.max_bitrate, frame_tx);
     let _guard = StopOnDrop(shared.clone());
 

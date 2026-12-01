@@ -2,6 +2,7 @@ mod auth;
 mod channels;
 mod db;
 mod encode;
+mod files;
 mod import;
 mod rdp;
 mod session;
@@ -24,6 +25,9 @@ pub struct Config {
     pub db_url: String,
     /// Upper bound for the video bitrate, in bits per second.
     pub max_bitrate: u32,
+    /// Folder holding each user's shared files (one subfolder per user),
+    /// redirected into sessions as a drive. None turns file sharing off.
+    pub drive_root: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -42,6 +46,13 @@ impl Config {
             udp_ports: (lo.parse()?, hi.parse()?),
             db_url: var("DATABASE_URL", "sqlite://portal.db"),
             max_bitrate: var("MAX_BITRATE", "6000000").parse().context("MAX_BITRATE")?,
+            drive_root: match var("DRIVE_ROOT", "/var/lib/rust-portal/drive").as_str() {
+                "" | "off" => None,
+                dir => {
+                    std::fs::create_dir_all(dir).with_context(|| format!("DRIVE_ROOT {dir}"))?;
+                    Some(std::fs::canonicalize(dir).with_context(|| format!("DRIVE_ROOT {dir}"))?)
+                }
+            },
         })
     }
 }

@@ -19,6 +19,7 @@ use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr};
+use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndDvcState};
@@ -138,6 +139,7 @@ async fn connect(
     height: u16,
     audio: [AudioHandler; 2],
     clip: ClipBackend,
+    drive: Option<std::path::PathBuf>,
 ) -> anyhow::Result<(ironrdp_connector::ConnectionResult, Framed, ironrdp_connector::Config)> {
     let config = build_config(conn, width, height);
     let port = u16::try_from(conn.port).unwrap_or(3389);
@@ -152,13 +154,19 @@ async fn connect(
     // Sound: Windows 8 and later use the AUDIO_PLAYBACK_DVC dynamic channel
     // and fall back to the static RDPSND one; both are offered. Windows only
     // sends sound to clients that also have the device redirection channel
-    // (as FreeRDP does), so RDPDR is announced, with no devices in it.
+    // (as FreeRDP does), so RDPDR is always announced. It carries the user's
+    // shared folder as a drive, or no devices at all.
+    let rdpdr = match drive {
+        Some(dir) => Rdpdr::new(Box::new(NixRdpdrBackend::new(dir.to_string_lossy().into_owned())), "rust-portal".to_owned())
+            .with_drives(Some(vec![(crate::files::DRIVE_DEVICE_ID, crate::files::DRIVE_NAME.to_owned())])),
+        None => Rdpdr::new(Box::new(NoopRdpdrBackend), "rust-portal".to_owned()),
+    };
     let [audio_static, audio_dvc] = audio;
     // Windows opens the lossy channel too and drops sound if it is refused;
     // both share one negotiation state.
     let audio_dvc = RdpsndDvcState::new(Box::new(audio_dvc));
     let mut connector = ClientConnector::new(config.clone(), client_addr)
-        .with_static_channel(Rdpdr::new(Box::new(NoopRdpdrBackend), "rust-portal".to_owned()))
+        .with_static_channel(rdpdr)
         .with_static_channel(Rdpsnd::new(Box::new(audio_static)))
         .with_static_channel(
             DrdynvcClient::new()
@@ -206,12 +214,13 @@ pub async fn run(
     shared: Arc<Shared>,
     mut input_rx: mpsc::Receiver<InputMsg>,
     out: RdpOut,
+    drive: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     let clip_events = Arc::new(Mutex::new(Vec::new()));
     let audio = [AudioHandler::new(out.audio.clone())?, AudioHandler::new(out.audio.clone())?];
     let (result, mut framed, _config) =
-        connect(&conn, width, height, audio, ClipBackend::new(clip_events.clone())).await?;
+        connect(&conn, width, height, audio, ClipBackend::new(clip_events.clone()), drive).await?;
     info!(
         connection = conn.id,
         width = result.desktop_size.width,
@@ -292,6 +301,15 @@ pub async fn run(
                     let msgs = c.drive_timeouts()?;
                     let bytes = stage.process_svc_processor_messages(msgs)?;
                     if !bytes.is_empty() {
+                        framed.write_all(&bytes).await?;
+                    }
+                }
+                // Drive requests the backend finished later (e.g. waiting locks).
+                if let Some(d) = stage.get_svc_processor_mut::<Rdpdr>() {
+                    let msgs = d.poll_deferred_messages()?;
+                    if !msgs.is_empty() {
+                        let msgs = ironrdp_svc::SvcProcessorMessages::<Rdpdr>::new(msgs);
+                        let bytes = stage.process_svc_processor_messages(msgs)?;
                         framed.write_all(&bytes).await?;
                     }
                 }
@@ -510,7 +528,7 @@ pub async fn probe(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let (audio_tx, mut audio_rx) = mpsc::channel(256);
     let out = RdpOut { events: events_tx, audio: audio_tx };
-    let rdp = tokio::spawn(run(conn, 1366, 768, shared.clone(), input_rx, out));
+    let rdp = tokio::spawn(run(conn, 1366, 768, shared.clone(), input_rx, out, None));
     let encoder = crate::encode::spawn(shared.clone(), 6_000_000, frame_tx);
 
     let begin = Instant::now();

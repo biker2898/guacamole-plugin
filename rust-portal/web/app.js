@@ -90,6 +90,173 @@ $("pw-form").addEventListener("submit", async (e) => {
   err.textContent = "Password changed.";
 });
 
+// ---------- shared files (WORKDRIVE in Windows) ----------
+
+const files = { path: "" };
+// Big files go up in parts: Cloudflare refuses request bodies over 100 MB.
+const UPLOAD_PART = 32 * 1024 * 1024;
+
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  const units = ["KB", "MB", "GB", "TB"];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+  return (n < 10 ? n.toFixed(1) : Math.round(n)) + " " + units[i];
+}
+
+function openFiles() {
+  const dlg = $("files-dialog");
+  // Inside the viewer while in a session, so it shows in full screen too.
+  $(current ? "viewer" : "home").append(dlg);
+  if (!dlg.open) dlg.showModal();
+  loadFiles(files.path);
+}
+$("files-open").addEventListener("click", openFiles);
+$("hud-files").addEventListener("click", openFiles);
+$("files-close").addEventListener("click", () => $("files-dialog").close());
+$("files-refresh").addEventListener("click", () => loadFiles(files.path));
+$("files-dialog").addEventListener("close", () => { if (current) $("screen").focus(); });
+
+async function loadFiles(path) {
+  const err = $("files-error");
+  err.textContent = "";
+  const r = await api("/api/files?path=" + encodeURIComponent(path));
+  if (r.status === 401 && !current) { $("files-dialog").close(); return show("login"); }
+  if (!r.ok) {
+    // The folder was removed (e.g. in Windows): back to the top.
+    if (r.status === 404 && path) return loadFiles("");
+    err.textContent = r.data.error || "Could not list the files.";
+    return;
+  }
+  files.path = path;
+  const crumbs = $("files-crumbs");
+  crumbs.replaceChildren();
+  const parts = path ? path.split("/") : [];
+  const crumb = (label, to) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.addEventListener("click", () => loadFiles(to));
+    crumbs.append(b);
+  };
+  crumb("WORKDRIVE", "");
+  parts.forEach((name, i) => {
+    crumbs.append("›");
+    crumb(name, parts.slice(0, i + 1).join("/"));
+  });
+  const list = $("files-list");
+  list.replaceChildren();
+  const join = (name) => (path ? path + "/" : "") + name;
+  for (const e of r.data.entries) {
+    const li = document.createElement("li");
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    const when = e.modified ? new Date(e.modified * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
+    if (e.dir) {
+      const b = document.createElement("button");
+      b.className = "open";
+      b.textContent = "📁 " + e.name;
+      b.addEventListener("click", () => loadFiles(join(e.name)));
+      li.append(b);
+      meta.textContent = when;
+    } else {
+      const a = document.createElement("a");
+      a.href = "/api/files/download?path=" + encodeURIComponent(join(e.name));
+      a.download = e.name;
+      a.textContent = "📄 " + e.name;
+      a.title = "Download";
+      li.append(a);
+      meta.textContent = fmtSize(e.size) + (when ? " · " + when : "");
+    }
+    li.append(meta);
+    list.append(li);
+  }
+  if (!r.data.entries.length) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = "This folder is empty.";
+    list.append(li);
+  }
+}
+
+// One part of an upload, with progress. Resolves to { ok, status, data }.
+function sendPart(url, blob, onProgress) {
+  return new Promise((resolve) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", url);
+    x.upload.onprogress = (e) => onProgress(e.loaded);
+    x.onload = () => {
+      let data = {};
+      try { data = JSON.parse(x.responseText); } catch (_) { /* empty */ }
+      resolve({ ok: x.status >= 200 && x.status < 300, status: x.status, data });
+    };
+    x.onerror = x.onabort = () => resolve({ ok: false, status: 0, data: {} });
+    x.send(blob);
+  });
+}
+
+async function uploadFiles(list, path) {
+  const box = $("files-uploads");
+  for (const f of Array.from(list)) {
+    const row = document.createElement("div");
+    const name = document.createElement("span");
+    const state = document.createElement("span");
+    name.textContent = f.name;
+    row.append(name, state);
+    box.append(row);
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    let offset = 0;
+    let failed = null;
+    do {
+      const part = f.slice(offset, offset + UPLOAD_PART);
+      const done = offset + part.size >= f.size;
+      const q = new URLSearchParams({ path, name: f.name, id, offset, done });
+      const r = await sendPart("/api/files/upload?" + q, part, (loaded) => {
+        state.textContent = f.size ? Math.floor(((offset + loaded) / f.size) * 100) + "%" : "…";
+      });
+      if (!r.ok) {
+        failed = r.data.error || (r.status ? "Upload failed (" + r.status + ")." : "Upload failed: connection lost.");
+        break;
+      }
+      offset += part.size;
+    } while (offset < f.size);
+    state.textContent = failed || "Uploaded";
+    state.classList.toggle("bad", !!failed);
+    if (!failed) setTimeout(() => row.remove(), 8000);
+    if ($("files-dialog").open && files.path === path) loadFiles(path);
+  }
+}
+
+$("files-upload").addEventListener("click", () => $("files-pick").click());
+$("files-pick").addEventListener("change", (e) => {
+  const picked = Array.from(e.target.files);
+  e.target.value = "";
+  uploadFiles(picked, files.path);
+});
+
+// Dropping files on the dialog puts them in the folder shown; on the remote
+// screen, at the top of the drive.
+const isFileDrag = (e) => e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files");
+for (const [el, target] of [[$("files-dialog"), () => files.path], [$("viewer"), () => ""]]) {
+  el.addEventListener("dragover", (e) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    $("files-dialog").classList.add("drop");
+  });
+  el.addEventListener("dragleave", (e) => {
+    if (e.target === el) $("files-dialog").classList.remove("drop");
+  });
+  el.addEventListener("drop", (e) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    $("files-dialog").classList.remove("drop");
+    const path = target();
+    if (!$("files-dialog").open) { files.path = path; openFiles(); }
+    uploadFiles(e.dataTransfer.files, path);
+  });
+}
+
 async function home(me) {
   $("hello").textContent = me.username;
   $("manage").classList.toggle("hidden", !me.is_admin);
