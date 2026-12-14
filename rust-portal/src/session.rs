@@ -335,6 +335,7 @@ fn send_event(rtc: &mut Rtc, out: &mut DcOut, event: RdpEvent) {
         }
         RdpEvent::Size { width, height } => out.push(&json!({ "t": "size", "w": width, "h": height })),
         RdpEvent::ResizeUnsupported => out.push(&json!({ "t": "size_unsupported" })),
+        RdpEvent::Download(path) => out.push(&json!({ "t": "download", "path": path })),
     }
     out.flush(rtc);
 }

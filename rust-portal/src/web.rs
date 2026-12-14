@@ -855,6 +855,10 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, FsError> + Se
 struct FilesQuery {
     #[serde(default)]
     path: String,
+    /// Delete the file once it is sent (Download folder only), as Guacamole
+    /// does with files Windows saves there.
+    #[serde(default)]
+    take: bool,
 }
 
 async fn files_list(State(app): AppState, headers: HeaderMap, Query(q): Query<FilesQuery>) -> Response {
@@ -876,31 +880,48 @@ async fn files_download(State(app): AppState, headers: HeaderMap, Query(q): Quer
         Ok(v) => v,
         Err(r) => return r,
     };
+    if q.take && !files::in_download(&q.path) {
+        return error(StatusCode::BAD_REQUEST, "Only files in the Download folder are removed after download.");
+    }
     let rel = q.path.clone();
-    let (path, file, size) = match blocking(move || {
+    let (path, file, size, modified) = match blocking(move || {
         let path = files::resolve(&dir, &rel)?;
         let file = std::fs::File::open(&path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(FsError::NotFound);
         }
-        Ok((path, file, meta.len()))
+        Ok((path, file, meta.len(), meta.modified().ok()))
     })
     .await
     {
         Ok(v) => v,
         Err(r) => return r,
     };
-    info!(username = %user.username, path = %q.path, size, "file download");
+    info!(username = %user.username, path = %q.path, size, take = q.take, "file download");
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let stream = futures_util::stream::unfold(Some(tokio::fs::File::from_std(file)), |file| async move {
-        let mut file = file?;
+    // Removed once the last byte is sent, unless Windows saved it again
+    // meanwhile.
+    let take = q.take.then(|| (path.clone(), size, modified, user.username.clone(), q.path.clone()));
+    let stream = futures_util::stream::unfold(Some((tokio::fs::File::from_std(file), take)), |state| async move {
+        let (mut file, take) = state?;
         let mut buf = vec![0u8; 256 * 1024];
         match file.read(&mut buf).await {
-            Ok(0) => None,
+            Ok(0) => {
+                drop(file);
+                if let Some((path, size, modified, username, rel)) = take {
+                    let unchanged = tokio::fs::symlink_metadata(&path)
+                        .await
+                        .is_ok_and(|m| m.is_file() && m.len() == size && m.modified().ok() == modified);
+                    if unchanged && tokio::fs::remove_file(&path).await.is_ok() {
+                        info!(%username, path = %rel, "downloaded file removed from Download");
+                    }
+                }
+                None
+            }
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok(axum::body::Bytes::from(buf)), Some(file)))
+                Some((Ok(axum::body::Bytes::from(buf)), Some((file, take))))
             }
             Err(e) => Some((Err(e), None)),
         }
@@ -1296,8 +1317,12 @@ mod tests {
 
         let (s, r, _) = call(&t, "GET", "/api/files", None, false, None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{r}");
+        // A new folder holds only the Download folder.
+        let names = |r: &serde_json::Value| -> Vec<String> {
+            r["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_owned()).collect()
+        };
         let (s, r, _) = call(&t, "GET", "/api/files", Some(&a), false, None).await;
-        assert_eq!((s, r), (StatusCode::OK, json!({ "entries": [] })));
+        assert_eq!((s, names(&r)), (StatusCode::OK, vec!["Download".to_owned()]));
 
         // In two parts; the file appears only after the last one.
         let up = |name: &str, offset: u64, done: bool| {
@@ -1306,7 +1331,7 @@ mod tests {
         let (s, _, _) = raw(&t, "POST", &up("r%C3%A9sum%C3%A9.txt", 0, false), &a, b"hello ").await;
         assert_eq!(s, StatusCode::OK);
         let (_, r, _) = call(&t, "GET", "/api/files", Some(&a), false, None).await;
-        assert_eq!(r, json!({ "entries": [] }));
+        assert_eq!(names(&r), ["Download"]);
         let (s, _, _) = raw(&t, "POST", &up("r%C3%A9sum%C3%A9.txt", 3, true), &a, b"x").await;
         assert_eq!(s, StatusCode::CONFLICT, "a part out of step is refused");
         let (s, _, _) = raw(&t, "POST", &up("r%C3%A9sum%C3%A9.txt", 0, false), &a, b"hello ").await;
@@ -1315,15 +1340,23 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
 
         let (_, r, _) = call(&t, "GET", "/api/files", Some(&a), false, None).await;
-        assert_eq!(r["entries"][0]["name"], "résumé.txt");
-        assert_eq!(r["entries"][0]["size"], 11);
+        assert_eq!(names(&r), ["Download", "résumé.txt"]);
+        assert_eq!(r["entries"][1]["size"], 11);
         let (s, h, body) = raw(&t, "GET", "/api/files/download?path=r%C3%A9sum%C3%A9.txt", &a, b"").await;
         assert_eq!((s, body.as_slice()), (StatusCode::OK, b"hello world".as_slice()));
         assert!(h[header::CONTENT_DISPOSITION].to_str().unwrap().contains("filename*=UTF-8''r%C3%A9sum%C3%A9.txt"));
 
+        // A file taken from Download is gone once sent; take works only there.
+        std::fs::write(t._dir.0.with_extension("drive").join("worker/Download/out.txt"), b"saved").unwrap();
+        let (s, _, _) = raw(&t, "GET", "/api/files/download?path=r%C3%A9sum%C3%A9.txt&take=true", &a, b"").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _, body) = raw(&t, "GET", "/api/files/download?path=Download%2Fout.txt&take=true", &a, b"").await;
+        assert_eq!((s, body.as_slice()), (StatusCode::OK, b"saved".as_slice()));
+        assert!(!t._dir.0.with_extension("drive").join("worker/Download/out.txt").exists());
+
         // Each user sees only their own folder.
         let (_, r, _) = call(&t, "GET", "/api/files", Some(&b), false, None).await;
-        assert_eq!(r, json!({ "entries": [] }));
+        assert_eq!(names(&r), ["Download"]);
         let (s, _, _) = raw(&t, "GET", "/api/files/download?path=..%2Fworker%2Fr%C3%A9sum%C3%A9.txt", &b, b"").await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         let (s, _, _) = raw(&t, "POST", &up("a%2Fb", 0, true), &a, b"x").await;

@@ -852,7 +852,22 @@ function onServerMessage(s, video, data) {
   } else if (msg.t === "size_unsupported") {
     noLiveResize.add(s.conn.id);
     reconnect(s);
+  } else if (msg.t === "download" && typeof msg.path === "string") {
+    // Windows saved a file to WORKDRIVE's Download folder.
+    autoDownload(msg.path);
   }
+}
+
+// Downloads a file of the shared folder without leaving the page. The
+// server then removes it from the Download folder, as Guacamole does.
+function autoDownload(path) {
+  const a = document.createElement("a");
+  a.href = "/api/files/download?take=true&path=" + encodeURIComponent(path);
+  a.download = path.slice(path.lastIndexOf("/") + 1);
+  a.hidden = true;
+  document.body.append(a);
+  a.click();
+  a.remove();
 }
 
 // Turns a Windows cursor (RGBA, straight alpha) into a CSS cursor value. The

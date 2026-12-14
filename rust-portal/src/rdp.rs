@@ -19,7 +19,6 @@ use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr};
-use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndDvcState};
@@ -58,6 +57,9 @@ pub enum RdpEvent {
     Size { width: u16, height: u16 },
     /// Windows cannot resize this session live; the viewer reconnects instead.
     ResizeUnsupported,
+    /// Windows saved this file (path in the shared folder) to the Download
+    /// folder; the viewer downloads it.
+    Download(String),
 }
 
 /// Where the RDP task sends things for the viewer.
@@ -140,6 +142,7 @@ async fn connect(
     audio: [AudioHandler; 2],
     clip: ClipBackend,
     drive: Option<std::path::PathBuf>,
+    events: mpsc::UnboundedSender<RdpEvent>,
 ) -> anyhow::Result<(ironrdp_connector::ConnectionResult, Framed, ironrdp_connector::Config)> {
     let config = build_config(conn, width, height);
     let port = u16::try_from(conn.port).unwrap_or(3389);
@@ -157,7 +160,7 @@ async fn connect(
     // (as FreeRDP does), so RDPDR is always announced. It carries the user's
     // shared folder as a drive, or no devices at all.
     let rdpdr = match drive {
-        Some(dir) => Rdpdr::new(Box::new(NixRdpdrBackend::new(dir.to_string_lossy().into_owned())), "rust-portal".to_owned())
+        Some(dir) => Rdpdr::new(Box::new(crate::files::DriveBackend::new(dir, events)), "rust-portal".to_owned())
             .with_drives(Some(vec![(crate::files::DRIVE_DEVICE_ID, crate::files::DRIVE_NAME.to_owned())])),
         None => Rdpdr::new(Box::new(NoopRdpdrBackend), "rust-portal".to_owned()),
     };
@@ -220,7 +223,7 @@ pub async fn run(
     let clip_events = Arc::new(Mutex::new(Vec::new()));
     let audio = [AudioHandler::new(out.audio.clone())?, AudioHandler::new(out.audio.clone())?];
     let (result, mut framed, _config) =
-        connect(&conn, width, height, audio, ClipBackend::new(clip_events.clone()), drive).await?;
+        connect(&conn, width, height, audio, ClipBackend::new(clip_events.clone()), drive, out.events.clone()).await?;
     info!(
         connection = conn.id,
         width = result.desktop_size.width,
