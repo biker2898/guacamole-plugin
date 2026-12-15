@@ -790,14 +790,22 @@ async fn admin_end_session(State(app): AppState, headers: HeaderMap, Path(id): P
         Err(r) => return r,
     };
     let session = app.live.lock().unwrap().get(&id).cloned();
-    match session {
-        Some(s) => {
-            s.stop.notify_one();
-            info!(admin = %admin.username, user = %s.username, connection = %s.connection, "session ended by admin");
-            ok()
-        }
-        None => error(StatusCode::NOT_FOUND, "That session already ended."),
+    let Some(s) = session else {
+        return error(StatusCode::NOT_FOUND, "That session already ended.");
+    };
+    // Sign the user out too, so nobody at their screen can just reconnect.
+    // An admin ending their own session keeps this browser signed in.
+    let signed_out = match (s.user_id == admin.id, session_token(&headers)) {
+        (true, Some(token)) => db::delete_other_sessions(&app.pool, s.user_id, &auth::token_hash(&token)).await,
+        _ => db::delete_user_sessions(&app.pool, s.user_id).await,
+    };
+    if let Err(e) = signed_out {
+        return db_error("end session", e);
     }
+    // Their other open sessions would still show the desktop.
+    app.end_sessions_of(s.user_id);
+    info!(admin = %admin.username, user = %s.username, connection = %s.connection, "session ended by admin, user signed out");
+    ok()
 }
 
 // ---------- shared files ----------

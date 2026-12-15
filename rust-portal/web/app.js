@@ -510,6 +510,14 @@ async function openSession(conn, attempt = 0) {
       video.focus();
       // The window may have changed while connecting.
       if (getRes() === "fit") resizeRemote(s);
+    } else if (msg.signed_out) {
+      // Ended by an administrator, who also signed us out: take the picture
+      // off the screen at once, and offer no Reconnect.
+      closeSession();
+      setStatus("");
+      if (document.fullscreenElement) document.exitFullscreen();
+      $("login-error").textContent = msg.error;
+      show("login");
     } else if (msg.error) {
       s.error = msg.error;
       s.retry = !!msg.retry;

@@ -406,8 +406,10 @@ pub async fn run(
         Err(e) => {
             // The browser reconnects by itself after a retryable error.
             let retry = e.is::<Retryable>();
+            // The browser drops the picture and shows the sign-in page.
+            let signed_out = e.is::<SignedOut>();
             warn!(user = %username, connection = id, retry, "session error: {e:#}");
-            send_json(&mut ws, json!({ "error": format!("{e:#}"), "retry": retry })).await;
+            send_json(&mut ws, json!({ "error": format!("{e:#}"), "retry": retry, "signed_out": signed_out })).await;
             format!("{e:#}")
         }
     };
@@ -427,6 +429,19 @@ impl std::fmt::Display for Retryable {
 }
 
 impl std::error::Error for Retryable {}
+
+/// An administrator ended the session (End button, account disabled or
+/// deleted); the user is signed out as well.
+#[derive(Debug)]
+struct SignedOut;
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("An administrator ended this session.")
+    }
+}
+
+impl std::error::Error for SignedOut {}
 
 /// How long the media path may stay down before the session ends. ICE
 /// "disconnected" is often brief (Wi-Fi hiccup, a phone pausing a background
@@ -681,7 +696,7 @@ async fn run_inner(
                 }
                 continue;
             }
-            _ = stop.notified() => break Err(anyhow::anyhow!("An administrator ended this session.")),
+            _ = stop.notified() => break Err(SignedOut.into()),
             _ = keepalive.tick() => {
                 // Proxies (Cloudflare: 100 s) drop idle WebSockets, which would end the session.
                 send_json(ws, json!({ "t": "ping" })).await;

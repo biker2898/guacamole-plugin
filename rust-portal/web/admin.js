@@ -252,7 +252,7 @@ async function loadSessions() {
       el("td", { class: "actions" }, el("button", {
         class: "btn danger",
         onclick: async () => {
-          if (!confirm(`End ${s.username}'s session on ${s.connection}?`)) return;
+          if (!confirm(`End ${s.username}'s session on ${s.connection}? This also signs ${s.username} out of the portal everywhere.`)) return;
           adminError(await api(`/api/admin/sessions/${s.id}/end`, {}));
           loadSessions();
         },
