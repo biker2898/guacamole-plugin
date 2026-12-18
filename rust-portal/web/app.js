@@ -516,7 +516,8 @@ async function openSession(conn, attempt = 0) {
       closeSession();
       setStatus("");
       if (document.fullscreenElement) document.exitFullscreen();
-      $("login-error").textContent = msg.error;
+      // No message: whoever is at the screen sees a plain sign-in page.
+      $("login-error").textContent = "";
       show("login");
     } else if (msg.error) {
       s.error = msg.error;

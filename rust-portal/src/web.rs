@@ -196,7 +196,7 @@ async fn login(
     let user = db::user_by_name(&app.pool, req.username.trim()).await.ok().flatten();
     let stored = user
         .as_ref()
-        .filter(|u| !u.disabled)
+        .filter(|u| !u.disabled && !u.locked)
         .map(|u| u.password_hash.clone())
         // Hash anyway for unknown users so timing does not reveal which names exist.
         .unwrap_or_else(|| "argon2id$00000000000000000000000000000000$00".to_owned());
@@ -204,7 +204,9 @@ async fn login(
     let ok = tokio::task::spawn_blocking(move || auth::verify_password(&stored, &password))
         .await
         .unwrap_or(false);
-    let Some(user) = user.filter(|u| ok && !u.disabled) else {
+    // A locked account (End button) gets exactly the wrong-password answer,
+    // so whoever is at the screen cannot tell it was locked.
+    let Some(user) = user.filter(|u| ok && !u.disabled && !u.locked) else {
         app.ban.record_failure(ip);
         warn!(%ip, username = %req.username, "login failed");
         return error(StatusCode::UNAUTHORIZED, "Invalid username or password.");
@@ -543,6 +545,7 @@ async fn admin_create_user(State(app): AppState, headers: HeaderMap, Json(req): 
 struct UserUpdate {
     is_admin: Option<bool>,
     disabled: Option<bool>,
+    locked: Option<bool>,
     totp_disabled: Option<bool>,
     password: Option<String>,
     #[serde(default)]
@@ -564,8 +567,8 @@ async fn admin_update_user(
         return error(StatusCode::NOT_FOUND, "No such user.");
     };
     // Keep at least the acting admin able to get back in.
-    if id == admin.id && (req.is_admin == Some(false) || req.disabled == Some(true)) {
-        return error(StatusCode::BAD_REQUEST, "You cannot remove your own admin rights or disable yourself.");
+    if id == admin.id && (req.is_admin == Some(false) || req.disabled == Some(true) || req.locked == Some(true)) {
+        return error(StatusCode::BAD_REQUEST, "You cannot remove your own admin rights or disable or lock yourself.");
     }
     let hash = match &req.password {
         Some(p) if p.chars().count() < MIN_PASSWORD => {
@@ -582,6 +585,7 @@ async fn admin_update_user(
         for (flag, value) in [
             (UserFlag::Admin, req.is_admin),
             (UserFlag::Disabled, req.disabled),
+            (UserFlag::Locked, req.locked),
             (UserFlag::TotpDisabled, req.totp_disabled),
         ] {
             if let Some(v) = value {
@@ -597,9 +601,10 @@ async fn admin_update_user(
         if let Some(ids) = &req.connections {
             db::set_user_connections(&app.pool, id, ids).await?;
         }
-        // New password or disabled account: sign them out everywhere (except
-        // the admin changing their own password in this browser).
-        if req.disabled == Some(true) || (hash.is_some() && id != admin.id) {
+        // New password, disabled or locked account: sign them out everywhere
+        // (except the admin changing their own password in this browser).
+        let shut_out = req.disabled == Some(true) || req.locked == Some(true);
+        if shut_out || (hash.is_some() && id != admin.id) {
             db::delete_user_sessions(&app.pool, id).await?;
         }
         Ok(())
@@ -608,7 +613,7 @@ async fn admin_update_user(
     if let Err(e) = result {
         return db_error("update user", e);
     }
-    if req.disabled == Some(true) {
+    if req.disabled == Some(true) || req.locked == Some(true) {
         app.end_sessions_of(id);
     }
     info!(
@@ -616,6 +621,7 @@ async fn admin_update_user(
         user = %target.username,
         is_admin = ?req.is_admin,
         disabled = ?req.disabled,
+        locked = ?req.locked,
         totp_disabled = ?req.totp_disabled,
         password = hash.is_some(),
         reset_totp = req.reset_totp,
@@ -793,18 +799,27 @@ async fn admin_end_session(State(app): AppState, headers: HeaderMap, Path(id): P
     let Some(s) = session else {
         return error(StatusCode::NOT_FOUND, "That session already ended.");
     };
-    // Sign the user out too, so nobody at their screen can just reconnect.
-    // An admin ending their own session keeps this browser signed in.
-    let signed_out = match (s.user_id == admin.id, session_token(&headers)) {
-        (true, Some(token)) => db::delete_other_sessions(&app.pool, s.user_id, &auth::token_hash(&token)).await,
-        _ => db::delete_user_sessions(&app.pool, s.user_id).await,
-    };
-    if let Err(e) = signed_out {
+    // Panic button: sign the user out and lock the account, so nobody at
+    // their screen can reconnect or sign in again, even with the password.
+    // An admin ending their own session is neither locked nor signed out here.
+    let own = s.user_id == admin.id;
+    let shut_out: sqlx::Result<()> = async {
+        match (own, session_token(&headers)) {
+            (true, Some(token)) => db::delete_other_sessions(&app.pool, s.user_id, &auth::token_hash(&token)).await,
+            _ => db::delete_user_sessions(&app.pool, s.user_id).await,
+        }?;
+        if !own {
+            db::set_user_flag(&app.pool, s.user_id, UserFlag::Locked, true).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = shut_out {
         return db_error("end session", e);
     }
     // Their other open sessions would still show the desktop.
     app.end_sessions_of(s.user_id);
-    info!(admin = %admin.username, user = %s.username, connection = %s.connection, "session ended by admin, user signed out");
+    info!(admin = %admin.username, user = %s.username, connection = %s.connection, locked = !own, "session ended by admin, user signed out");
     ok()
 }
 
@@ -1154,7 +1169,7 @@ mod tests {
         let flame_secret = auth::new_totp_secret();
         let biker = add_user(&t.pool, "biker", "biker-pass", true, None).await;
         add_user(&t.pool, "flame", "flame-pass", true, Some(&flame_secret)).await;
-        add_user(&t.pool, "worker", "worker-pass", false, None).await;
+        let worker = add_user(&t.pool, "worker", "worker-pass", false, None).await;
 
         // Admin without 2FA.
         let (s, me, cookie) = login(&t, "biker", "biker-pass", "").await;
@@ -1237,6 +1252,26 @@ mod tests {
         let (s, _, _) = call(&t, "GET", "/api/connections", cookie.as_deref(), false, None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "disabling signs the user out");
 
+        // Locked: the right password gets the wrong-password answer, until unlocked.
+        let (_, wrong, _) = login(&t, "worker", "not-the-pass", "").await;
+        let (s, _, _) = call(&t, "POST", &format!("/api/admin/users/{worker}"), Some(&biker_cookie), true,
+            Some(json!({ "locked": true }))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _, _) = call(&t, "GET", "/api/connections", Some(&worker_cookie), false, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "locking signs the user out");
+        let (s, body, cookie) = login(&t, "worker", "worker-pass", "").await;
+        assert_eq!((s, &body, cookie), (StatusCode::UNAUTHORIZED, &wrong, None));
+        let (_, users, _) = call(&t, "GET", "/api/admin/users", Some(&biker_cookie), false, None).await;
+        assert!(users.as_array().unwrap().iter().any(|u| u["username"] == "worker" && u["locked"] == true));
+        let (s, _, _) = call(&t, "POST", &format!("/api/admin/users/{biker}"), Some(&biker_cookie), true,
+            Some(json!({ "locked": true }))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "an admin cannot lock themselves");
+        call(&t, "POST", &format!("/api/admin/users/{worker}"), Some(&biker_cookie), true,
+            Some(json!({ "locked": false }))).await;
+        let (s, _, cookie) = login(&t, "worker", "worker-pass", "").await;
+        assert_eq!(s, StatusCode::OK);
+        let worker_cookie = cookie.unwrap();
+
         // Reset 2FA, change password, delete.
         let (s, _, _) = call(&t, "POST", &format!("/api/admin/users/{newbie}"), Some(&biker_cookie), true,
             Some(json!({ "disabled": false, "reset_totp": true, "password": "another-pass" }))).await;
@@ -1316,7 +1351,7 @@ mod tests {
     #[tokio::test]
     async fn shared_files() {
         let t = setup().await;
-        add_user(&t.pool, "worker", "worker-pass", false, None).await;
+        let worker = add_user(&t.pool, "worker", "worker-pass", false, None).await;
         add_user(&t.pool, "other", "other-pass", false, None).await;
         let (_, _, a) = login(&t, "worker", "worker-pass", "").await;
         let (_, _, b) = login(&t, "other", "other-pass", "").await;

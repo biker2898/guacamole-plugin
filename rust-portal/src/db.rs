@@ -25,6 +25,7 @@ pub struct User {
     pub is_admin: bool,
     pub disabled: bool,
     pub totp_pending: Option<String>,
+    pub locked: bool,
 }
 
 #[derive(FromRow, Serialize, Clone, Debug)]
@@ -61,7 +62,7 @@ pub async fn user_by_name(pool: &SqlitePool, username: &str) -> sqlx::Result<Opt
 pub async fn user_by_session(pool: &SqlitePool, token_hash: &str) -> sqlx::Result<Option<User>> {
     sqlx::query_as(
         "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ? AND s.expires_at > ? AND NOT u.disabled",
+         WHERE s.token_hash = ? AND s.expires_at > ? AND NOT u.disabled AND NOT u.locked",
     )
     .bind(token_hash)
     .bind(now_unix())
@@ -177,6 +178,7 @@ pub struct UserRow {
     pub username: String,
     pub is_admin: bool,
     pub disabled: bool,
+    pub locked: bool,
     pub totp_disabled: bool,
     pub totp_enrolled: bool,
     /// Comma-separated connection ids (SQLite has no arrays).
@@ -186,7 +188,7 @@ pub struct UserRow {
 
 pub async fn list_users(pool: &SqlitePool) -> sqlx::Result<Vec<UserRow>> {
     sqlx::query_as(
-        "SELECT u.id, u.username, u.is_admin, u.disabled, u.totp_disabled,
+        "SELECT u.id, u.username, u.is_admin, u.disabled, u.locked, u.totp_disabled,
                 u.totp_secret IS NOT NULL AS totp_enrolled,
                 (SELECT group_concat(connection_id) FROM user_connections WHERE user_id = u.id) AS connection_ids
          FROM users u ORDER BY u.username COLLATE NOCASE",
@@ -223,6 +225,7 @@ pub async fn set_user_flag(pool: &SqlitePool, id: i64, column: UserFlag, value: 
     let sql = match column {
         UserFlag::Admin => "UPDATE users SET is_admin = ? WHERE id = ?",
         UserFlag::Disabled => "UPDATE users SET disabled = ? WHERE id = ?",
+        UserFlag::Locked => "UPDATE users SET locked = ? WHERE id = ?",
         UserFlag::TotpDisabled => "UPDATE users SET totp_disabled = ? WHERE id = ?",
     };
     sqlx::query(sql).bind(value).bind(id).execute(pool).await?;
@@ -233,6 +236,7 @@ pub async fn set_user_flag(pool: &SqlitePool, id: i64, column: UserFlag, value: 
 pub enum UserFlag {
     Admin,
     Disabled,
+    Locked,
     TotpDisabled,
 }
 

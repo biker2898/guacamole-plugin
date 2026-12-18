@@ -79,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
             for u in db::list_users(&pool).await? {
                 let twofa = if u.totp_disabled { "off" } else if u.totp_enrolled { "on" } else { "setup" };
                 let n = u.connection_ids.as_deref().map_or(0, |s| s.split(',').count());
-                let status = if u.disabled { "disabled" } else { "active" };
+                let status = if u.disabled { "disabled" } else if u.locked { "locked" } else { "active" };
                 println!("{:<20} {:<6} {:<10} {:<9} {n}", u.username, u.is_admin, twofa, status);
             }
             Ok(())

@@ -79,7 +79,7 @@ function renderUsers() {
       el("td", {}, u.username),
       el("td", {}, u.is_admin ? tag("admin", "on") : tag("user")),
       el("td", {}, twoFactor),
-      el("td", {}, u.disabled ? tag("disabled", "bad") : tag("active")),
+      el("td", {}, u.disabled ? tag("disabled", "bad") : u.locked ? tag("locked", "bad") : tag("active")),
       el("td", {}, computers),
       el("td", { class: "actions" }, el("button", { class: "btn secondary", onclick: () => editUser(u) }, "Edit")),
     ));
@@ -103,6 +103,8 @@ function editUser(u) {
   $("u-totp-off").checked = !isNew && u.totp_disabled;
   $("u-disabled").checked = !isNew && u.disabled;
   $("u-disabled-row").classList.toggle("hidden", isNew);
+  $("u-locked").checked = !isNew && u.locked;
+  $("u-locked-row").classList.toggle("hidden", isNew);
   $("u-delete").classList.toggle("hidden", isNew);
   $("u-reset-totp").classList.toggle("hidden", isNew || !u.totp_enrolled);
   $("u-totp-state").textContent = isNew
@@ -138,6 +140,7 @@ $("user-form").addEventListener("submit", async (e) => {
     r = await api("/api/admin/users", { ...body, username: $("u-name").value.trim(), password });
   } else {
     body.disabled = $("u-disabled").checked;
+    body.locked = $("u-locked").checked;
     if (password) body.password = password;
     r = await api(`/api/admin/users/${u.id}`, body);
   }
@@ -252,7 +255,7 @@ async function loadSessions() {
       el("td", { class: "actions" }, el("button", {
         class: "btn danger",
         onclick: async () => {
-          if (!confirm(`End ${s.username}'s session on ${s.connection}? This also signs ${s.username} out of the portal everywhere.`)) return;
+          if (!confirm(`End ${s.username}'s session on ${s.connection}? This also signs ${s.username} out everywhere and locks the account: sign-in then fails as if the password were wrong, until you unlock it under Users, Edit.`)) return;
           adminError(await api(`/api/admin/sessions/${s.id}/end`, {}));
           loadSessions();
         },
